@@ -12,14 +12,14 @@ Fault-tolerant async actors built on Tokio.
 
 ## Why fork?
 
-- **Larger production scope** — Piying targets real-time networked games and other latency-sensitive distributed systems, driving changes to codec flexibility, networking, and error handling that go beyond upstream's focus.
-- **AI-generated code welcome** — the upstream project does not accept AI-generated contributions. Piying has no such restriction.
+- **Larger production scope** — Piying adds codec flexibility and extends upstream's networking and error handling for real-time networked games and other latency-sensitive distributed systems.
+- **AI-generated code welcome** — unlike upstream, Piying accepts AI-generated contributions.
 
 ## Key differences from upstream
 
 - Pluggable codec system (rkyv, serde, or custom) — decoupled from the core actor framework
 - `PiyingRkyvCodec` for high-performance binary serialization via rkyv
-- Various networking and swarm improvements for production P2P use
+- Networking and swarm improvements for production P2P use
 
 ## Installation
 
@@ -30,8 +30,8 @@ Add Piying to your Cargo dependencies:
 piying = "0.3"
 ```
 
-The default features enable actor macros and tracing. Optional remote networking
-is layered, and needs `serde-codec` or `rkyv-codec`:
+Default features enable actor macros and tracing. Optional remote networking
+features build on one another and require `serde-codec` or `rkyv-codec`:
 
 - `remote`: messaging core (request-response, `remote::Behaviour`, `#[remote_message]`).
   Bring your own libp2p swarm. No Kademlia, mDNS or transports are compiled in.
@@ -45,11 +45,11 @@ See the [API documentation](https://docs.rs/piying) for actor and messaging exam
 
 ## Choosing bootstrap transports (0.3.1)
 
-`remote-bootstrap` still builds the TCP + QUIC + mDNS swarm. Deployments that do not
-use multicast discovery can depend on `remote-quic` (or `remote-tcp`) instead and
-drop libp2p-mdns and hickory-proto. Without `remote-mdns`,
-`bootstrap()` discovers no peers on its own; dial them or look them up through the
-registry.
+`remote-bootstrap` still builds the TCP + QUIC + mDNS swarm. If you don't use
+multicast discovery, choose `remote-quic` or `remote-tcp` instead of
+`remote-bootstrap` to drop libp2p-mdns and hickory-proto. Without `remote-mdns`,
+`bootstrap()` discovers no peers on its own; dial them or look them up through
+the registry.
 
 ## Migrating to 0.3.0
 
@@ -60,19 +60,19 @@ Kademlia name lookup. Without `remote-registry`, `ActorRef::register` and
 
 ## Migrating to 0.2.0
 
-`ActorPool` worker errors now preserve `SendError<M, R::Error>` rather than only
-the handler error. Callers matching a pool's handler failure must handle that
-nested send-error type.
+`ActorPool` worker errors now preserve the full `SendError<M, R::Error>`, not
+just the handler error. Callers matching a pool's handler failure must match
+that nested send-error type.
 
 Piying 0.2.0 requires libp2p 0.57.0 for consumers that compose Piying's
 network behaviours or exchange libp2p types with Piying. Custom request-response
 codecs implement libp2p's native async methods without `#[async_trait]`. The
 minimum Rust version remains 1.88.0.
 
-`registry::Event::RoutingUpdated::addresses` is now `Box<kad::Addresses>` to
-keep the larger upstream address collection out of every remote event. Borrowed
-access works through dereferencing; use `*addresses` when moving the collection
-into code that expects an owned `kad::Addresses`.
+`registry::Event::RoutingUpdated::addresses` is now `Box<kad::Addresses>` so
+the larger upstream collection doesn't inflate every remote event. Dereference
+to borrow it, or, if you own the box, use `*addresses` to move out an owned
+`kad::Addresses`.
 
 The `remote-mdns` feature (and so `remote-bootstrap`) requires `hickory-proto` 0.26.3 or later in the 0.26 series to
 resolve `RUSTSEC-2026-0118` and `RUSTSEC-2026-0119`. The existing rkyv framing helpers
@@ -99,15 +99,14 @@ just ci
 simit init ci --check --diff
 ```
 
-GitHub Actions checks the entire workspace with all features and without
-default features, including its declared minimum Rust version. The
-`minimal-library` gate separately checks Piying's library with no features and
-with macros only; library-only checks avoid dev-dependencies re-enabling default
-features. The required `feature-matrix` gate also runs `just ci` for
-separate serde/rkyv lint and test runs, minimal-feature tests, and the
-`tokio_unstable` build. The `packaging` gate checks workspace package contents
-and verifies the macros crate archive. Both gates run before crate publishing
-as well.
+GitHub Actions checks the full workspace with all features and without default
+features, including at the declared minimum Rust version. The `minimal-library`
+gate checks Piying's library twice, with no features and with macros only.
+Library-only checks keep dev-dependencies from re-enabling defaults. The
+required `feature-matrix` gate runs `just ci` to lint and test serde/rkyv
+separately, test minimal features, and build with `tokio_unstable`. The
+`packaging` gate checks workspace package contents and verifies the macros
+crate archive. Both gates also run before crate publishing.
 
 Publishing requires the GitHub repository secret `CRATES_IO_API_TOKEN` and a
 signed version tag trusted by `keys/maintainers.gpg`. The workflow publishes
@@ -117,9 +116,7 @@ fails validation before any release gates or publication run.
 
 ## License
 
-Piying is dual-licensed under either:
+Like the original Piying project, Piying offers a choice of two licenses:
 
 - MIT License ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
-
-Same as the original Piying project.
