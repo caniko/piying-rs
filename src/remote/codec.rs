@@ -156,7 +156,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// PiyingRkyvCodec — thin wrapper over libp2p_rkyv_codec for piying wire types
+// PiyingRkyvCodec — THSP versioned frames for libp2p request-response
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "rkyv-codec")]
@@ -165,7 +165,7 @@ mod rkyv_transport {
 
     use futures::prelude::*;
     use libp2p::{StreamProtocol, request_response};
-    use libp2p_rkyv_codec::{VersionedFrameConfig, read_versioned_rkyv, write_versioned_rkyv};
+    use rkyv::{rancor, util::AlignedVec};
 
     use super::super::messaging::{Config, SwarmRequest, SwarmResponse};
 
@@ -203,14 +203,6 @@ mod rkyv_transport {
                 response_size_maximum: config.response_size_maximum(),
             }
         }
-
-        fn request_frame_config(&self) -> VersionedFrameConfig {
-            VersionedFrameConfig::new(WIRE_MAGIC, WIRE_VERSION, self.request_size_maximum)
-        }
-
-        fn response_frame_config(&self) -> VersionedFrameConfig {
-            VersionedFrameConfig::new(WIRE_MAGIC, WIRE_VERSION, self.response_size_maximum)
-        }
     }
 
     impl Clone for PiyingRkyvCodec {
@@ -235,6 +227,61 @@ mod rkyv_transport {
 
     fn io_invalid_data(message: impl Into<String>) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message.into())
+    }
+
+    async fn read_frame(
+        io: &mut (impl AsyncRead + Unpin),
+        limit: u64,
+        context: &str,
+    ) -> io::Result<AlignedVec> {
+        let mut header = [0; 10];
+        io.read_exact(&mut header).await?;
+        if header[..4] != WIRE_MAGIC {
+            return Err(io_invalid_data(format!(
+                "{context} bad magic: expected THSP, got {:02x?}",
+                &header[..4]
+            )));
+        }
+        let version = u16::from_le_bytes([header[4], header[5]]);
+        if version != WIRE_VERSION {
+            return Err(io_invalid_data(format!(
+                "{context} unsupported wire version: {version} (expected {WIRE_VERSION})"
+            )));
+        }
+        let len = u32::from_le_bytes([header[6], header[7], header[8], header[9]]);
+        if u64::from(len) > limit {
+            return Err(io_invalid_data(format!(
+                "{context} frame too large: {len} > {limit}"
+            )));
+        }
+        let mut payload = AlignedVec::new();
+        payload.resize(len as usize, 0);
+        io.read_exact(&mut payload).await?;
+        Ok(payload)
+    }
+
+    async fn write_frame(
+        io: &mut (impl AsyncWrite + Unpin),
+        payload: &[u8],
+        limit: u64,
+        context: &str,
+    ) -> io::Result<()> {
+        let len = payload.len();
+        if len as u64 > limit {
+            return Err(io_invalid_data(format!(
+                "{context} frame too large: {len} > {limit}"
+            )));
+        }
+        let len = u32::try_from(len).map_err(|_| {
+            io_invalid_data(format!("{context} frame too large for u32 length: {len}"))
+        })?;
+        let mut header = [0; 10];
+        header[..4].copy_from_slice(&WIRE_MAGIC);
+        header[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        header[6..].copy_from_slice(&len.to_le_bytes());
+        io.write_all(&header).await?;
+        io.write_all(payload).await?;
+        io.close().await
     }
 
     fn validate_request_envelope(envelope: PiyingWireRequestEnvelope) -> io::Result<SwarmRequest> {
@@ -286,8 +333,9 @@ mod rkyv_transport {
         {
             #[cfg(not(feature = "tracing"))]
             let _ = p;
-            let envelope: PiyingWireRequestEnvelope =
-                read_versioned_rkyv(io, self.request_frame_config(), "request").await?;
+            let payload = read_frame(io, self.request_size_maximum, "request").await?;
+            let envelope = rkyv::from_bytes::<_, rancor::Error>(&payload)
+                .map_err(|e| io_invalid_data(e.to_string()))?;
             let request = validate_request_envelope(envelope)?;
             #[cfg(feature = "tracing")]
             tracing::trace!(protocol = %p, summary = %request.summary(), "decoded piying request");
@@ -304,8 +352,9 @@ mod rkyv_transport {
         {
             #[cfg(not(feature = "tracing"))]
             let _ = p;
-            let envelope: PiyingWireResponseEnvelope =
-                read_versioned_rkyv(io, self.response_frame_config(), "response").await?;
+            let payload = read_frame(io, self.response_size_maximum, "response").await?;
+            let envelope = rkyv::from_bytes::<_, rancor::Error>(&payload)
+                .map_err(|e| io_invalid_data(e.to_string()))?;
             let response = validate_response_envelope(envelope)?;
             #[cfg(feature = "tracing")]
             tracing::trace!(protocol = %p, summary = %response.summary(), "decoded piying response");
@@ -330,7 +379,9 @@ mod rkyv_transport {
                 version: WIRE_VERSION,
                 request: req,
             };
-            write_versioned_rkyv(io, &envelope, self.request_frame_config(), "request").await
+            let payload = rkyv::to_bytes::<rancor::Error>(&envelope)
+                .map_err(|e| io_invalid_data(e.to_string()))?;
+            write_frame(io, &payload, self.request_size_maximum, "request").await
         }
 
         async fn write_response<T>(
@@ -351,7 +402,9 @@ mod rkyv_transport {
                 version: WIRE_VERSION,
                 response: resp,
             };
-            write_versioned_rkyv(io, &envelope, self.response_frame_config(), "response").await
+            let payload = rkyv::to_bytes::<rancor::Error>(&envelope)
+                .map_err(|e| io_invalid_data(e.to_string()))?;
+            write_frame(io, &payload, self.response_size_maximum, "response").await
         }
     }
 
@@ -359,6 +412,9 @@ mod rkyv_transport {
     mod tests {
         use super::*;
         use crate::remote::wire::WireActorId;
+        use libp2p::request_response::Codec;
+
+        const PROTOCOL: StreamProtocol = StreamProtocol::new("/test/rkyv");
 
         fn test_actor_id() -> WireActorId {
             WireActorId {
@@ -367,8 +423,8 @@ mod rkyv_transport {
             }
         }
 
-        #[test]
-        fn request_envelope_roundtrip() {
+        #[tokio::test]
+        async fn request_envelope_roundtrip() {
             let request = SwarmRequest::Tell {
                 actor_id: test_actor_id(),
                 actor_remote_id: "actor".into(),
@@ -377,30 +433,48 @@ mod rkyv_transport {
                 mailbox_timeout: None,
                 immediate: false,
             };
-            let envelope = PiyingWireRequestEnvelope {
-                magic: WIRE_MAGIC,
-                version: WIRE_VERSION,
-                request,
-            };
-            let payload = libp2p_rkyv_codec::encode_rkyv(&envelope).unwrap();
-            let decoded: PiyingWireRequestEnvelope =
-                libp2p_rkyv_codec::decode_rkyv(&payload).unwrap();
-            let request = validate_request_envelope(decoded).unwrap();
+            let mut codec = PiyingRkyvCodec::new(&Config::default());
+            let mut cursor = futures::io::Cursor::new(Vec::new());
+            codec
+                .write_request(&PROTOCOL, &mut cursor, request)
+                .await
+                .unwrap();
+            cursor.set_position(0);
+            let request = codec.read_request(&PROTOCOL, &mut cursor).await.unwrap();
             assert_eq!(request.summary(), "Tell actor::message payload=3B");
         }
 
-        #[test]
-        fn response_envelope_roundtrip() {
-            let envelope = PiyingWireResponseEnvelope {
-                magic: WIRE_MAGIC,
-                version: WIRE_VERSION,
-                response: SwarmResponse::Tell(Ok(())),
-            };
-            let payload = libp2p_rkyv_codec::encode_rkyv(&envelope).unwrap();
-            let decoded: PiyingWireResponseEnvelope =
-                libp2p_rkyv_codec::decode_rkyv(&payload).unwrap();
-            let response = validate_response_envelope(decoded).unwrap();
+        #[tokio::test]
+        async fn response_envelope_roundtrip() {
+            let mut codec = PiyingRkyvCodec::new(&Config::default());
+            let mut cursor = futures::io::Cursor::new(Vec::new());
+            codec
+                .write_response(&PROTOCOL, &mut cursor, SwarmResponse::Tell(Ok(())))
+                .await
+                .unwrap();
+            cursor.set_position(0);
+            let response = codec.read_response(&PROTOCOL, &mut cursor).await.unwrap();
             assert_eq!(response.summary(), "Tell ok");
+        }
+
+        #[tokio::test]
+        async fn frame_preserves_v2_bytes_and_checks_limits_before_io() {
+            let mut cursor = futures::io::Cursor::new(Vec::new());
+            let err = write_frame(&mut cursor, b"abc", 2, "response")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(cursor.get_ref().is_empty());
+            write_frame(&mut cursor, b"abc", 3, "response")
+                .await
+                .unwrap();
+            assert_eq!(cursor.get_ref(), b"THSP\x02\x00\x03\x00\x00\x00abc");
+            let mut header = &cursor.get_ref()[..10];
+            let err = read_frame(&mut header, 2, "response").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let mut truncated = &cursor.get_ref()[..12];
+            let err = read_frame(&mut truncated, 3, "response").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
 
         #[tokio::test]
@@ -409,9 +483,8 @@ mod rkyv_transport {
             header[..4].copy_from_slice(b"BAD!");
             header[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
             let mut cursor = futures::io::Cursor::new(header);
-            let config = VersionedFrameConfig::new(WIRE_MAGIC, WIRE_VERSION, 1024);
             assert!(
-                read_versioned_rkyv::<PiyingWireRequestEnvelope, _>(&mut cursor, config, "request")
+                read_frame(&mut cursor, 1024, "request")
                     .await
                     .unwrap_err()
                     .to_string()
@@ -425,9 +498,8 @@ mod rkyv_transport {
             header[..4].copy_from_slice(&WIRE_MAGIC);
             header[4..6].copy_from_slice(&1u16.to_le_bytes());
             let mut cursor = futures::io::Cursor::new(header);
-            let config = VersionedFrameConfig::new(WIRE_MAGIC, WIRE_VERSION, 1024);
             assert!(
-                read_versioned_rkyv::<PiyingWireRequestEnvelope, _>(&mut cursor, config, "request")
+                read_frame(&mut cursor, 1024, "request")
                     .await
                     .unwrap_err()
                     .to_string()

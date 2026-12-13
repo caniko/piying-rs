@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `rkyv-codec` no longer pulls in a second libp2p stack through
+  `libp2p-rkyv-codec`. Existing peers still use the same `THSP` v2 frames.
+
 ## [0.3.1] - 2026-11-19
 
 ### Added

@@ -75,10 +75,9 @@ access works through dereferencing; use `*addresses` when moving the collection
 into code that expects an owned `kad::Addresses`.
 
 The `remote-mdns` feature (and so `remote-bootstrap`) requires `hickory-proto` 0.26.3 or later in the 0.26 series to
-resolve `RUSTSEC-2026-0118` and `RUSTSEC-2026-0119`. The existing rkyv framing helpers
-remain supplied by `libp2p-rkyv-codec 0.3`; Piying implements the libp2p 0.57
-codec itself. Remote protocol identifiers and the `THSP` version-2 rkyv framing
-remain unchanged.
+resolve `RUSTSEC-2026-0118` and `RUSTSEC-2026-0119`. Piying implements the libp2p
+0.57 codec directly. Remote protocol identifiers and `THSP` version-2 rkyv
+framing remain unchanged.
 
 ## Upstream features (inherited)
 
